@@ -21,17 +21,19 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             exe: ""
+            rustflags: ""
+          # the C runtime linked in, so the exe needs no Visual C++ redistributable
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: .exe
+            rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
     env:
-      # Windows: the C runtime linked in, so the exe needs no Visual C++ redistributable
-      RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v7
         with:
