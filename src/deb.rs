@@ -1,15 +1,16 @@
-//! `cargo xtask build-deb`: a Debian package in `target/debian/`, laid out by the
-//! `[package.metadata.deb]` table of the app's `Cargo.toml` and built by `cargo-deb` (installed if missing).
+//! `cargo lacet build deb`: a Debian package in `target/debian/`, laid out by the
+//! `[package.metadata.deb]` table of the package's `Cargo.toml` and built by `cargo-deb` (installed if missing).
 
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::tools::{Result, cargo, repo_root, run, works, zip_file};
+use crate::config::project;
+use crate::tools::{Result, cargo, run, works, zip_file};
 use crate::version::in_release;
 
 pub fn run_task(fast: bool, stable: bool, as_version: Option<&str>, with_zip: bool) -> Result<()> {
     if !cfg!(target_os = "linux") {
-        return Err("build-deb only runs on Linux".into());
+        return Err("build deb only runs on Linux".into());
     }
     in_release(fast, stable, as_version, || build(fast, with_zip, false).map(drop))
 }
@@ -27,11 +28,12 @@ pub fn build(fast: bool, with_zip: bool, no_build: bool) -> Result<PathBuf> {
         }
         println!("dpkg-shlibdeps is missing (package dpkg-dev): this .deb names no library versions");
     }
-    let out = repo_root().join("target/debian");
+    let project = project()?;
+    let out = project.root.join("target/debian");
     let profile = if fast { "fast" } else { "release" };
     run(cargo()
-        .current_dir(repo_root())
-        .args(["deb", "--package", "cachemire", "--locked", "--profile", profile])
+        .current_dir(&project.root)
+        .args(["deb", "--package", &project.config.package, "--locked", "--profile", profile])
         .args(no_build.then_some("--no-build")))?;
     println!("\nPackage written under {}", out.display());
     // the package cargo-deb just wrote: the newest .deb of the folder

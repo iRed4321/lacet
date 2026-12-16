@@ -1,11 +1,12 @@
 //! Release versions: worked out by the Release workflow from the latest `v<version>` tags and a
-//! request (see `cargo ship`), then written into the checkout being built, never committed.
+//! request (see `cargo lacet`), then written into the checkout being built, never committed.
 
 use semver::{Prerelease, Version};
 
 use std::path::Path;
 
-use crate::tools::{APP_MANIFEST, Result, git, repo_root};
+use crate::config::project;
+use crate::tools::{Result, git};
 
 /// The package's `version = "..."` line (the first one at the start of a line,
 /// as dependency versions are indented or inline) and its value.
@@ -16,7 +17,7 @@ fn find_version(toml: &str) -> Result<(usize, Version)> {
             return Ok((i, version));
         }
     }
-    Err("no semver `version = \"x.y.z\"` line in the app's Cargo.toml".into())
+    Err("no semver `version = \"x.y.z\"` line in the package's Cargo.toml".into())
 }
 
 /// The package version in `toml`, as "x.y.z" or "x.y.z-pre".
@@ -33,7 +34,7 @@ pub fn msi_version(version: &str) -> String {
     }
 }
 
-/// What to release, as the Release workflow is asked for it (`cargo xtask next-version`).
+/// What to release, as the Release workflow is asked for it (`cargo lacet next-version`).
 #[derive(Clone, PartialEq, Debug)]
 pub enum Request {
     /// The next beta: the following one of those under way, else the first of the next minor.
@@ -141,8 +142,9 @@ fn with_version(toml: &str, line: usize, version: &Version) -> String {
         .collect()
 }
 
-/// `lock` with the app's own `[[package]]` entry at `version`, keeping each line's own ending.
-fn with_locked_version(lock: &str, version: &Version) -> Result<String> {
+/// `lock` with the `[[package]]` entry of `package` at `version`, keeping each line's own ending.
+fn with_locked_version(lock: &str, package: &str, version: &Version) -> Result<String> {
+    let name = format!("name = \"{package}\"");
     let mut out = String::with_capacity(lock.len());
     let (mut in_app, mut found) = (false, false);
     for text in lock.split_inclusive('\n') {
@@ -152,45 +154,54 @@ fn with_locked_version(lock: &str, version: &Version) -> Result<String> {
             (in_app, found) = (false, true);
             continue;
         }
-        in_app = line == "name = \"cachemire\"";
+        in_app = line == name;
         out += text;
     }
-    found.then_some(out).ok_or_else(|| "no cachemire package in Cargo.lock".into())
+    found.then_some(out).ok_or_else(|| format!("no {package} package in Cargo.lock"))
 }
 
-/// Writes `version` into the app's Cargo.toml and Cargo.lock, building nothing.
-fn write_version(root: &Path, version: &Version) -> Result<()> {
+/// Writes `version` into the package's Cargo.toml (`manifest`) and Cargo.lock, building nothing.
+fn write_version(root: &Path, manifest: &str, version: &Version) -> Result<()> {
     let read = |name: &str| std::fs::read_to_string(root.join(name)).map_err(|e| format!("reading {name}: {e}"));
     let write = |name: &str, text: String| std::fs::write(root.join(name), text).map_err(|e| format!("writing {name}: {e}"));
-    let toml = read(APP_MANIFEST)?;
+    let toml = read(manifest)?;
     let (line, _) = find_version(&toml)?;
-    let lock = with_locked_version(&read("Cargo.lock")?, version)?;
-    write(APP_MANIFEST, with_version(&toml, line, version))?;
+    let lock = with_locked_version(&read("Cargo.lock")?, &project()?.config.package, version)?;
+    write(manifest, with_version(&toml, line, version))?;
     write("Cargo.lock", lock)
 }
 
-/// The app's Cargo.toml and Cargo.lock written at a release's version, put back as committed when dropped.
+/// The package's Cargo.toml and Cargo.lock written at a release's version, put back as committed when dropped.
 struct Stamped<'a> {
     root: &'a Path,
+    manifest: &'a str,
 }
 
 impl<'a> Stamped<'a> {
     fn new(root: &'a Path, version: &Version) -> Result<Self> {
-        if !git(root, &["status", "--porcelain", "--", APP_MANIFEST, "Cargo.lock"])?.is_empty() {
-            return Err(format!("{APP_MANIFEST} or Cargo.lock has uncommitted changes: commit or stash them first"));
+        let manifest = project()?.manifest()?;
+        if !git(root, &["status", "--porcelain", "--", manifest, "Cargo.lock"])?.is_empty() {
+            return Err(format!("{manifest} or Cargo.lock has uncommitted changes: commit or stash them first"));
         }
-        write_version(root, version)?;
+        write_version(root, manifest, version)?;
         println!("Building as version {version}.");
-        Ok(Self { root })
+        Ok(Self { root, manifest })
     }
 }
 
 impl Drop for Stamped<'_> {
     fn drop(&mut self) {
-        if let Err(e) = git(self.root, &["checkout", "--quiet", "--", APP_MANIFEST, "Cargo.lock"]) {
-            eprintln!("could not put {APP_MANIFEST} and Cargo.lock back: {e}");
+        if let Err(e) = git(self.root, &["checkout", "--quiet", "--", self.manifest, "Cargo.lock"]) {
+            eprintln!("could not put {} and Cargo.lock back: {e}", self.manifest);
         }
     }
+}
+
+/// The version in the package's Cargo.toml, as the working tree has it (a release's once stamped).
+pub fn current_version() -> Result<String> {
+    let project = project()?;
+    let manifest = project.manifest()?;
+    read_version(&std::fs::read_to_string(project.root.join(manifest)).map_err(|e| format!("reading {manifest}: {e}"))?)
 }
 
 /// The highest version among the `v*` tags in `tags` (one per line), skipping betas when `stable`.
@@ -214,46 +225,46 @@ impl Drop for Restore<'_> {
     }
 }
 
-/// Runs `build` on a release, with its version written into the app's Cargo.toml meanwhile. `as_version` builds the
+/// Runs `build` on a release, with its version written into the package's Cargo.toml meanwhile. `as_version` builds the
 /// working tree as that version (what the Release workflow does); otherwise the tag on HEAD if any, else the
 /// latest tag (the latest stable one with `stable`), checked out meanwhile. `fast` alone builds the working tree as is.
 pub fn in_release(fast: bool, stable: bool, as_version: Option<&str>, build: impl FnOnce() -> Result<()>) -> Result<()> {
-    let root = repo_root();
+    let root = project()?.root.as_path();
     if let Some(version) = as_version {
         if stable {
             return Err("--as-version builds the working tree as that version: it can't go with --stable".into());
         }
         let version = Version::parse(version).map_err(|e| format!("{version} is not a version: {e}"))?;
-        let _stamped = Stamped::new(&root, &version)?;
+        let _stamped = Stamped::new(root, &version)?;
         return build();
     }
     if fast {
         return if stable { Err("--fast builds the working tree: it can't go with --stable".into()) } else { build() };
     }
-    if !git(&root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+    if !git(root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
         return Err("the working tree has uncommitted changes: commit or stash them first".into());
     }
-    let at_head = highest(&git(&root, &["tag", "--points-at", "HEAD", "--list", "v*"])?, false);
+    let at_head = highest(&git(root, &["tag", "--points-at", "HEAD", "--list", "v*"])?, false);
     let version = match at_head.clone() {
         Some(version) if stable && !version.pre.is_empty() => {
             println!("HEAD is on the beta tag v{version}: nothing to build with --stable.");
             return Ok(());
         }
         Some(version) => version,
-        None => highest(&git(&root, &["tag", "--list", "v*"])?, stable).ok_or("no release tag to build from")?,
+        None => highest(&git(root, &["tag", "--list", "v*"])?, stable).ok_or("no release tag to build from")?,
     };
     let tag = format!("v{version}");
     if at_head.is_some() {
         println!("Building {tag}, the tag on HEAD.");
-        let _stamped = Stamped::new(&root, &version)?;
+        let _stamped = Stamped::new(root, &version)?;
         return build();
     }
-    let origin = git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|_| git(&root, &["rev-parse", "HEAD"]))?;
+    let origin = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|_| git(root, &["rev-parse", "HEAD"]))?;
     println!("Checking out {tag}...");
-    git(&root, &["checkout", "--quiet", &tag])?;
+    git(root, &["checkout", "--quiet", &tag])?;
     // dropped in reverse: the files are put back before HEAD is
-    let _restore = Restore { root: &root, origin };
-    let _stamped = Stamped::new(&root, &version)?;
+    let _restore = Restore { root, origin };
+    let _stamped = Stamped::new(root, &version)?;
     build()
 }
 
@@ -282,9 +293,14 @@ fn try_version(version: &Version, run: u64) -> Result<Version> {
     Ok(built)
 }
 
-/// `cargo xtask next-version`: prints the version `request` releases, or that of try build `try_run` of it.
+/// The version `request` releases, or that of try build `try_run` of it.
+pub fn planned_version(request: &str, try_run: Option<u64>) -> Result<Version> {
+    let version = next_version(&project()?.root, &Request::parse(request)?)?;
+    try_run.map_or(Ok(version.clone()), |run| try_version(&version, run))
+}
+
+/// `cargo lacet next-version`: prints [`planned_version`].
 pub fn print_next_version(request: &str, try_run: Option<u64>) -> Result<()> {
-    let version = next_version(&repo_root(), &Request::parse(request)?)?;
-    println!("{}", try_run.map_or(Ok(version.clone()), |run| try_version(&version, run))?);
+    println!("{}", planned_version(request, try_run)?);
     Ok(())
 }

@@ -1,19 +1,11 @@
-//! Helpers shared by the tasks: running commands and finding the repository.
+//! Helpers shared by the tasks: running commands, git and the GitHub CLI, zips.
 
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 pub type Result<T> = std::result::Result<T, String>;
-
-/// The repository root (the folder holding the workspace's `Cargo.toml`).
-pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("xtask sits in crates/ of the repository").to_path_buf()
-}
-
-/// The app's manifest, from the repository root: the one holding its version.
-pub const APP_MANIFEST: &str = "crates/cachemire/Cargo.toml";
 
 /// The `cargo` that is running this task.
 pub fn cargo() -> Command {
@@ -40,6 +32,16 @@ pub fn git(dir: &std::path::Path, args: &[&str]) -> Result<String> {
         return Err(format!("`git {}` failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The `owner/repo` of the repository on GitHub: the Actions run's, else that of the `origin` remote.
+pub fn github_repo(dir: &Path) -> Option<String> {
+    if let Some(repo) = std::env::var("GITHUB_REPOSITORY").ok().filter(|repo| !repo.is_empty()) {
+        return Some(repo);
+    }
+    let url = git(dir, &["remote", "get-url", "origin"]).ok()?;
+    let path = url.split_once("github.com").map(|(_, path)| path.trim_start_matches([':', '/']))?;
+    Some(path.trim_end_matches('/').trim_end_matches(".git").to_string())
 }
 
 /// Whether `git` in `dir` succeeds with `args`: for its yes-or-no questions, like `merge-base --is-ancestor`.
@@ -82,12 +84,22 @@ pub fn zip_file_with(file: &Path, zip_path: &Path, mode: u32, extra: &[(&str, &[
     let err = |e: &dyn std::fmt::Display| format!("zip {}: {e}", zip_path.display());
     let mut zip = zip::ZipWriter::new(File::create(zip_path).map_err(|e| err(&e))?);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(mode);
-    zip.start_file(file.file_name().and_then(|n| n.to_str()).unwrap_or("cachemire"), options).map_err(|e| err(&e))?;
+    zip.start_file(file.file_name().and_then(|n| n.to_str()).unwrap_or("file"), options).map_err(|e| err(&e))?;
     io::copy(&mut File::open(file).map_err(|e| err(&e))?, &mut zip).map_err(|e| err(&e))?;
     for (name, content) in extra {
         zip.start_file(*name, options).map_err(|e| err(&e))?;
         io::Write::write_all(&mut zip, content).map_err(|e| err(&e))?;
     }
     zip.finish().map_err(|e| err(&e))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+pub fn set_mode(_: &Path, _: u32) -> Result<()> {
     Ok(())
 }

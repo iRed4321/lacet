@@ -1,13 +1,14 @@
-//! `cargo xtask build-windows`: the release executable, an MSI installer (WiX v6 or v7) and
+//! `cargo lacet build windows`: the release executable, an MSI installer (WiX v6 or v7) and
 //! a portable zip (and a zip of the MSI on request), in target/windows. Built from the latest release tag.
-//! `cargo xtask build-installer-test`: the same MSI around a stand-in app, to try the installer.
+//! `cargo lacet msi`: the same MSI around another executable (a stand-in app, to try the installer).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::{project, required};
 use crate::report;
-use crate::tools::{APP_MANIFEST, Result, cargo, repo_root, run, works, zip_file, zip_file_with};
-use crate::version::{in_release, msi_version, read_version};
+use crate::tools::{Result, cargo, run, works, zip_file, zip_file_with};
+use crate::version::{current_version, in_release, msi_version};
 
 pub fn run_task(
     fast: bool,
@@ -22,30 +23,34 @@ pub fn run_task(
 }
 
 fn build(fast: bool, clean: bool, skip_installer: bool, with_zip: bool, reported: bool) -> Result<()> {
-    let root = repo_root();
+    let project = project()?;
+    let (root, name) = (&project.root, project.name());
     let profile = if fast { "fast" } else { "release" };
     let release = root.join("target").join(profile);
-    let exe = release.join(format!("cachemire{}", std::env::consts::EXE_SUFFIX));
+    let exe = release.join(format!("{}{}", project.bin(), std::env::consts::EXE_SUFFIX));
     let out = root.join(if fast { "target/windows-fast" } else { "target/windows" });
 
     if clean {
-        run(cargo().current_dir(&root).arg("clean"))?;
+        run(cargo().current_dir(root).arg("clean"))?;
     }
-    let version = read_version(&std::fs::read_to_string(root.join(APP_MANIFEST)).map_err(|e| e.to_string())?)?;
-    println!("Building Cachemire {version} ({profile})...");
-    run(cargo().current_dir(&root).args(["build", "--profile", profile, "--locked"]).args(reported.then_some("--timings")))?;
+    let version = current_version()?;
+    println!("Building {name} {version} ({profile})...");
+    run(cargo()
+        .current_dir(root)
+        .args(["build", "--package", &project.config.package, "--profile", profile, "--locked"])
+        .args(reported.then_some("--timings")))?;
     if !exe.is_file() {
         return Err(format!("executable not found: {}", exe.display()));
     }
 
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let zip_path = out.join(format!("Cachemire-Portable-{version}-x64.zip"));
-    // the empty `portable` file next to the exe keeps the app's data in a `data` folder beside it
-    zip_file_with(&exe, &zip_path, 0o755, &[("portable", b"")])?;
+    let zip_path = out.join(format!("{name}-Portable-{version}-x64.zip"));
+    let marker = project.config.windows.portable_file.as_deref().map(|file| (file, &b""[..]));
+    zip_file_with(&exe, &zip_path, 0o755, marker.as_slice())?;
 
     let mut msi = None;
     if !skip_installer {
-        let path = out.join(format!("Cachemire-{version}-x64.msi"));
+        let path = out.join(format!("{name}-{version}-x64.msi"));
         build_msi(&exe, &version, &path)?;
         if with_zip {
             zip_file(&path, &path.with_extension("msi.zip"), 0o644)?;
@@ -66,31 +71,23 @@ fn build(fast: bool, clean: bool, skip_installer: bool, with_zip: bool, reported
     Ok(())
 }
 
-/// Builds the installer test: the stand-in app of `installer-test`, built as `version`, in the real
-/// MSI, in target/installer-test. Quick to build, for trying installs, updates and removals.
-pub fn build_installer_test(version: &str) -> Result<()> {
-    if cfg!(not(windows)) {
-        return Err("the installer test is an MSI: it can only be built on Windows".into());
-    }
+/// `cargo lacet msi`: the MSI around `exe` as `version`, at `path`. Quick with a stand-in app, to try
+/// installing, updating and removing.
+pub fn msi_task(exe: &Path, version: &str, path: &Path) -> Result<()> {
     let version = semver::Version::parse(version).map_err(|e| format!("{version} is not a version: {e}"))?.to_string();
-    let root = repo_root();
-    println!("Building the installer test of Cachemire {version}...");
-    run(cargo()
-        .current_dir(&root)
-        .args(["build", "--release", "--locked", "--package", "installer-test"])
-        .env("CACHEMIRE_VERSION", &version))?;
-    let exe = root.join("target/release").join(format!("installer-test{}", std::env::consts::EXE_SUFFIX));
-    let out = root.join("target/installer-test");
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let path = out.join(format!("Cachemire-{version}-installer-test-x64.msi"));
-    build_msi(&exe, &version, &path)?;
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    build_msi(exe, &version, path)?;
     println!("\nInstaller:  {}", path.display());
     Ok(())
 }
 
-/// Writes the MSI of resources/cachemire.wxs at `path`, holding `exe` as `version`.
+/// Writes the MSI of the WiX source of `lacet.toml` at `path`, holding `exe` as `version`.
 fn build_msi(exe: &Path, version: &str, path: &Path) -> Result<()> {
-    let root = repo_root();
+    let project = project()?;
+    let root = &project.root;
+    let wxs = required(&project.config.windows.wxs, "windows.wxs")?;
     let wix = wix_command()?;
     let ui_extension = ensure_extension(&wix, "WixToolset.UI.wixext")?;
     let util_extension = ensure_extension(&wix, "WixToolset.Util.wixext")?;
@@ -102,7 +99,7 @@ fn build_msi(exe: &Path, version: &str, path: &Path) -> Result<()> {
         .arg("-ext")
         .arg(&util_extension)
         .arg("-b")
-        .arg(&root)
+        .arg(root)
         .arg("-d")
         .arg(format!("Version={}", msi_version(version)))
         .arg("-d")
@@ -111,7 +108,7 @@ fn build_msi(exe: &Path, version: &str, path: &Path) -> Result<()> {
         .arg(format!("ExePath={}", exe.display()))
         .arg("-o")
         .arg(path)
-        .arg(root.join("resources/cachemire.wxs")))
+        .arg(root.join(wxs)))
 }
 
 /// The WiX CLI: an installed one, else the .NET global tool, installed if missing

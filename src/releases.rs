@@ -1,4 +1,4 @@
-//! `cargo ship` (`cargo xtask release`): betas from `next`, fixes and stable releases through pull requests
+//! `cargo lacet`: betas from `next`, fixes and stable releases through pull requests
 //! into `main`, which the Release workflow publishes once merged. Drives git and the GitHub CLI (`gh`),
 //! so the branches, pull requests and release requests are all made from here.
 
@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use semver::Version;
 
 use crate::changelog::{self, CHANGELOG};
+use crate::config::{FILE, project};
 use crate::deps;
-use crate::tools::{Result, cargo, gh_command, gh_output, git, git_ok, repo_root, run};
+use crate::tools::{Result, cargo, gh_command, gh_output, git, git_ok, github_repo, run};
 use crate::version::{self, Request};
 
 /// The stable line: what's released as stable, and fixes about to be. Changed by pull requests only.
@@ -21,20 +22,16 @@ const FIX: &str = "fix/";
 const STABLE: &str = "stable/";
 /// The fix branches of the dependency updates Renovate merged into main (`fix/deps-<version>`).
 const DEPS: &str = "fix/deps-";
-/// The lock file, which `cargo ship sync` resolves the conflicts of.
+/// The lock file, which `cargo lacet sync` resolves the conflicts of.
 const LOCK: &str = "Cargo.lock";
-/// The token the Dependencies workflow works with (a repository secret): its pushes start the checks.
-const TOKEN: &str = "RENOVATE_TOKEN";
 /// The branches that ask the Release workflow for a beta (`release/<request>`).
 const REQUEST: &str = "release/";
 /// The label of a pull request the Release workflow publishes once it's merged.
 const LABEL: &str = "release";
-/// The checks a pull request into main must pass: the CI's lint and tests, on each OS.
-const CHECKS: [&str; 4] = ["Lint (ubuntu-latest)", "Lint (windows-latest)", "Test (ubuntu-latest)", "Test (windows-latest)"];
 
 #[derive(clap::Subcommand)]
-pub enum Ship {
-    /// On next: release it as the next beta (what `cargo ship` alone does)
+pub enum Releases {
+    /// On next: release it as the next beta (what `cargo lacet` alone does)
     Beta {
         /// After a stable release: start the betas of the next minor (the default)
         #[arg(long)]
@@ -78,29 +75,23 @@ pub enum Ship {
     DepsRelease,
 }
 
-/// `cargo ship [command]`: a beta when no command is given.
-pub fn run_task(command: Option<Ship>) -> Result<()> {
-    let root = repo_root();
+/// `cargo lacet [command]`: a beta when no command is given.
+pub fn run_task(command: Option<Releases>) -> Result<()> {
+    let project = project()?;
+    let root = project.root.clone();
     let repo = github_repo(&root).ok_or("the `origin` remote is not a GitHub repository")?;
-    let ship = Shipper { root, repo };
-    match command.unwrap_or(Ship::Beta { minor: false, major: false }) {
-        Ship::Beta { minor, major } => ship.beta(minor, major),
-        Ship::Stable { minor, major, yes } => ship.stable(minor, major, yes),
-        Ship::StartFix { name } => ship.start_fix(&name),
-        Ship::Fix { yes } => ship.fix(yes),
-        Ship::Try => ship.try_build(),
-        Ship::Sync => ship.sync_next(),
-        Ship::Status => ship.status(),
-        Ship::Setup => ship.setup(),
-        Ship::DepsRelease => ship.deps_release(),
+    let releaser = Releaser { root, repo, workflow: project.config.github.workflow.clone() };
+    match command.unwrap_or(Releases::Beta { minor: false, major: false }) {
+        Releases::Beta { minor, major } => releaser.beta(minor, major),
+        Releases::Stable { minor, major, yes } => releaser.stable(minor, major, yes),
+        Releases::StartFix { name } => releaser.start_fix(&name),
+        Releases::Fix { yes } => releaser.fix(yes),
+        Releases::Try => releaser.try_build(),
+        Releases::Sync => releaser.sync_next(),
+        Releases::Status => releaser.status(),
+        Releases::Setup => releaser.setup(),
+        Releases::DepsRelease => releaser.deps_release(),
     }
-}
-
-/// The `owner/repo` of the `origin` remote, when it is on GitHub.
-fn github_repo(root: &Path) -> Option<String> {
-    let url = git(root, &["remote", "get-url", "origin"]).ok()?;
-    let path = url.split_once("github.com").map(|(_, path)| path.trim_start_matches([':', '/']))?;
-    Some(path.trim_end_matches('/').trim_end_matches(".git").to_string())
 }
 
 /// Asks `question` on the terminal: true for y or yes.
@@ -112,13 +103,14 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// The repository, and its `owner/repo` on GitHub.
-struct Shipper {
+/// The repository, its `owner/repo` on GitHub, and the file of its release workflow.
+struct Releaser {
     root: PathBuf,
     repo: String,
+    workflow: String,
 }
 
-impl Shipper {
+impl Releaser {
     fn git(&self, args: &[&str]) -> Result<String> {
         git(&self.root, args)
     }
@@ -183,7 +175,7 @@ impl Shipper {
 
     /// Where the runs of the Release workflow are watched.
     fn runs_url(&self) -> String {
-        format!("https://github.com/{}/actions/workflows/release.yml", self.repo)
+        format!("https://github.com/{}/actions/workflows/{}", self.repo, self.workflow)
     }
 
     /// Pushes HEAD as `branch` on GitHub, with `force` when its history was rewritten (a rebased fix).
@@ -203,7 +195,7 @@ impl Shipper {
             "run",
             "list",
             "--workflow",
-            "release.yml",
+            &self.workflow,
             "--limit",
             "20",
             "--json",
@@ -309,7 +301,7 @@ impl Shipper {
         Ok(())
     }
 
-    /// `cargo ship sync`: next with what main has, pushed; the fix branches merged since are removed.
+    /// `cargo lacet sync`: next with what main has, pushed; the fix branches merged since are removed.
     fn sync_next(&self) -> Result<()> {
         self.on(NEXT, "sync brings main into next")?;
         self.fetch()?;
@@ -334,7 +326,7 @@ impl Shipper {
         Ok(())
     }
 
-    /// `cargo ship beta`: next, brought up to date and pushed, released as the next beta by pushing the
+    /// `cargo lacet beta`: next, brought up to date and pushed, released as the next beta by pushing the
     /// `release/<request>` branch the Release workflow starts from.
     fn beta(&self, minor: bool, major: bool) -> Result<()> {
         self.on(NEXT, "betas are released from next")?;
@@ -421,7 +413,7 @@ impl Shipper {
         }
     }
 
-    /// `cargo ship stable`: next, up to date with main, its changelog section named, pushed as
+    /// `cargo lacet stable`: next, up to date with main, its changelog section named, pushed as
     /// `stable/<version>` with a pull request into main, merged once its checks pass, then published.
     fn stable(&self, minor: bool, major: bool, yes: bool) -> Result<()> {
         self.on(NEXT, "a stable release is made from next, through a pull request into main")?;
@@ -446,7 +438,7 @@ impl Shipper {
         self.git(&["push", "--quiet", "--force", "origin", &format!("HEAD:refs/heads/{branch}")])?;
         let title = format!("Release {version}");
         let body = format!(
-            "{notes}\n\n---\nMerged once its checks pass, then published as v{version} by the Release workflow (`cargo ship stable`)."
+            "{notes}\n\n---\nMerged once its checks pass, then published as v{version} by the Release workflow (`cargo lacet stable`)."
         );
         let url = self.pull_request(&branch, &title, &body, false)?;
         self.merge_when_ready(&url, "--merge", &title)?;
@@ -457,7 +449,7 @@ impl Shipper {
         Ok(())
     }
 
-    /// `cargo ship start-fix`: a `fix/<name>` branch from main, the work in progress put aside (stashed),
+    /// `cargo lacet start-fix`: a `fix/<name>` branch from main, the work in progress put aside (stashed),
     /// pushed with a draft pull request into main, so its checks run at each push.
     fn start_fix(&self, name: &str) -> Result<()> {
         let branch = format!("{FIX}{name}");
@@ -473,7 +465,7 @@ impl Shipper {
         let stashed = !self.git(&["status", "--porcelain"])?.is_empty();
         if stashed {
             self.git(&["stash", "push", "--quiet", "--include-untracked", "--message", &stash_message(&from, &branch)])?;
-            println!("Stashed the uncommitted changes of {from}: `cargo ship fix` brings them back.");
+            println!("Stashed the uncommitted changes of {from}: `cargo lacet fix` brings them back.");
         }
         if let Err(e) = self.git(&["switch", "--quiet", "--no-track", "--create", &branch, &format!("origin/{MAIN}")]) {
             if stashed {
@@ -482,12 +474,12 @@ impl Shipper {
             return Err(e);
         }
         let started = || -> Result<String> {
-            self.git(&["config", &format!("branch.{branch}.ship-from"), &from])?;
-            self.git(&["config", &format!("branch.{branch}.ship-stashed"), if stashed { "true" } else { "false" }])?;
+            self.git(&["config", &format!("branch.{branch}.lacet-from"), &from])?;
+            self.git(&["config", &format!("branch.{branch}.lacet-stashed"), if stashed { "true" } else { "false" }])?;
             // GitHub only opens a pull request on a branch with a commit of its own; the squash merge drops it
             self.git(&["commit", "--quiet", "--allow-empty", "--message", &format!("Start fix {name}")])?;
             self.git(&["push", "--quiet", "--set-upstream", "origin", &branch])?;
-            let body = "A fix of the stable release. `cargo ship fix` releases it: it names its changelog section, \
+            let body = "A fix of the stable release. `cargo lacet fix` releases it: it names its changelog section, \
                         marks this pull request ready and merges it once its checks pass.";
             self.pull_request(&branch, &format!("Fix {name}"), body, true)
         };
@@ -498,16 +490,16 @@ impl Shipper {
         let stable = version::latest(&self.root)?.stable.map_or_else(|| MAIN.to_string(), |v| format!("v{v}"));
         println!("On {branch}, from {MAIN} ({stable}), with the draft pull request {url}.");
         println!(
-            "Commit and push the fix: the checks run at each push. `cargo ship try` builds its packages, `cargo ship fix` releases it."
+            "Commit and push the fix: the checks run at each push. `cargo lacet try` builds its packages, `cargo lacet fix` releases it."
         );
         Ok(())
     }
 
-    /// `cargo ship fix`: the fix branch rebased on main, its changelog section named, pushed, and its pull
+    /// `cargo lacet fix`: the fix branch rebased on main, its changelog section named, pushed, and its pull
     /// request readied to be squashed into main once its checks pass, then published. Back where it started.
     fn fix(&self, yes: bool) -> Result<()> {
         let branch = self.branch().filter(|b| b.starts_with(FIX)).ok_or(
-            "`cargo ship fix` releases the fix/<name> branch HEAD is on: start one with `cargo ship start-fix <name>`, or switch to it",
+            "`cargo lacet fix` releases the fix/<name> branch HEAD is on: start one with `cargo lacet start-fix <name>`, or switch to it",
         )?;
         if self.dirty()? {
             return Err("the fix has uncommitted changes: commit them first (or stash them), as only commits are released".into());
@@ -534,7 +526,7 @@ impl Shipper {
         let name = &branch[FIX.len()..];
         let title = format!("Release {version}: {name}");
         let body = format!(
-            "{notes}\n\n---\nSquashed into {MAIN} once its checks pass, then published as v{version} by the Release workflow (`cargo ship fix`)."
+            "{notes}\n\n---\nSquashed into {MAIN} once its checks pass, then published as v{version} by the Release workflow (`cargo lacet fix`)."
         );
         let url = self.pull_request(&branch, &title, &body, false)?;
         self.merge_when_ready(&url, "--squash", &title)?;
@@ -543,15 +535,15 @@ impl Shipper {
             self.runs_url()
         );
         println!(
-            "Once it's out, {NEXT} takes it in at the next `cargo ship` (or `cargo ship sync`): a beta brings it to the beta channel."
+            "Once it's out, {NEXT} takes it in at the next `cargo lacet` (or `cargo lacet sync`): a beta brings it to the beta channel."
         );
         self.go_back(&branch)
     }
 
-    /// Back on the branch `cargo ship start-fix` left for `branch`, its stashed changes restored.
+    /// Back on the branch `cargo lacet start-fix` left for `branch`, its stashed changes restored.
     fn go_back(&self, branch: &str) -> Result<()> {
-        let from = self.git(&["config", &format!("branch.{branch}.ship-from")]).unwrap_or_else(|_| NEXT.to_string());
-        let stashed = self.git(&["config", &format!("branch.{branch}.ship-stashed")]).is_ok_and(|v| v == "true");
+        let from = self.git(&["config", &format!("branch.{branch}.lacet-from")]).unwrap_or_else(|_| NEXT.to_string());
+        let stashed = self.git(&["config", &format!("branch.{branch}.lacet-stashed")]).is_ok_and(|v| v == "true");
         self.git(&["checkout", "--quiet", &from]).map_err(|e| format!("{e}\nHEAD stays on {branch}"))?;
         println!("Back on {from}.");
         if !stashed {
@@ -565,13 +557,13 @@ impl Shipper {
         };
         self.git(&["stash", "pop", "--quiet", entry])
             .map_err(|e| format!("{e}\nThe stashed changes of {from} stay in the stash ({entry})"))?;
-        let _ = self.git(&["config", "--unset", &format!("branch.{branch}.ship-stashed")]);
+        let _ = self.git(&["config", "--unset", &format!("branch.{branch}.lacet-stashed")]);
         println!("Its uncommitted changes are back.");
         Ok(())
     }
 
-    /// `cargo ship try`: the current branch, pushed, built by the Release workflow just below the version
-    /// it leads to (`cargo xtask next-version --try`), not released; its packages downloaded into target/try.
+    /// `cargo lacet try`: the current branch, pushed, built by the Release workflow just below the version
+    /// it leads to (`cargo lacet next-version --try`), not released; its packages downloaded into target/try.
     fn try_build(&self) -> Result<()> {
         let branch = self.branch().ok_or("HEAD is detached: try builds a branch, as GitHub has it")?;
         self.note_uncommitted()?;
@@ -587,7 +579,7 @@ impl Shipper {
             "run",
             "list",
             "--workflow",
-            "release.yml",
+            &self.workflow,
             "--event",
             "workflow_dispatch",
             "--branch",
@@ -598,7 +590,7 @@ impl Shipper {
             ".[].databaseId",
         ];
         let before = self.gh(&list)?;
-        self.gh(&["workflow", "run", "release.yml", "--ref", &branch, "--field", "request=try"])?;
+        self.gh(&["workflow", "run", &self.workflow, "--ref", &branch, "--field", "request=try"])?;
         // the run takes a few seconds to be listed
         let mut id = None;
         for _ in 0..30 {
@@ -622,7 +614,7 @@ impl Shipper {
         Ok(())
     }
 
-    /// `cargo ship deps-release`, in the Dependencies workflow: when main has dependency updates the latest
+    /// `cargo lacet deps-release`, in the Dependencies workflow: when main has dependency updates the latest
     /// stable release lacks, and no other release is under way, a `fix/deps-<version>` pull request of main
     /// with their changelog lines, merged once its checks pass and published as a fix; rebuilt if open.
     fn deps_release(&self) -> Result<()> {
@@ -673,7 +665,7 @@ impl Shipper {
         self.git(&["push", "--quiet", "--force", "origin", &format!("HEAD:refs/heads/{branch}")])?;
         let title = format!("Release {version}: dependencies");
         let body = format!(
-            "{notes}\n\n---\nThe dependency updates merged into {MAIN} since {tag}, squashed into it once its checks pass, then published as v{version} by the Release workflow (`cargo ship deps-release`)."
+            "{notes}\n\n---\nThe dependency updates merged into {MAIN} since {tag}, squashed into it once its checks pass, then published as v{version} by the Release workflow (`cargo lacet deps-release`)."
         );
         let url = self.pull_request(&branch, &title, &body, false)?;
         self.merge_when_ready(&url, "--squash", &title)?;
@@ -681,7 +673,7 @@ impl Shipper {
         Ok(())
     }
 
-    /// `cargo ship status`: the latest releases, what next and main have that the other lacks, the open
+    /// `cargo lacet status`: the latest releases, what next and main have that the other lacks, the open
     /// pull requests and the runs of the Release workflow under way.
     fn status(&self) -> Result<()> {
         self.fetch()?;
@@ -697,12 +689,12 @@ impl Shipper {
         let count = |range: String| self.git(&["rev-list", "--count", &range]).unwrap_or_else(|_| "?".into());
         let (main, next) = (format!("origin/{MAIN}"), format!("origin/{NEXT}"));
         if !self.git_ok(&["rev-parse", "--verify", "--quiet", &next]) {
-            println!("{NEXT}:    not on GitHub yet: `cargo ship setup`");
+            println!("{NEXT}:    not on GitHub yet: `cargo lacet setup`");
         } else {
             println!("{NEXT}:    {} commits since v{}", count(format!("v{}..{next}", latest.last)), latest.last);
             let behind = count(format!("{next}..{main}"));
             if behind != "0" {
-                println!("         {behind} commits of {MAIN} it lacks: `cargo ship sync`");
+                println!("         {behind} commits of {MAIN} it lacks: `cargo lacet sync`");
             }
         }
         if let Some(stable) = &latest.stable {
@@ -727,7 +719,7 @@ impl Shipper {
             "run",
             "list",
             "--workflow",
-            "release.yml",
+            &self.workflow,
             "--limit",
             "20",
             "--json",
@@ -739,7 +731,7 @@ impl Shipper {
         Ok(())
     }
 
-    /// `cargo ship setup`: next on GitHub and here, the repository's settings (auto-merge, merged branches
+    /// `cargo lacet setup`: next on GitHub and here, the repository's settings (auto-merge, merged branches
     /// deleted), the `release` label and the rules of main (pull requests passing the checks) and next.
     fn setup(&self) -> Result<()> {
         self.gh(&["auth", "status"]).map_err(|e| format!("{e}\nSign in to GitHub first: `gh auth login`"))?;
@@ -759,7 +751,7 @@ impl Shipper {
             "--color",
             "0e8a16",
             "--description",
-            "Published by the Release workflow once merged (cargo ship)",
+            "Published by the Release workflow once merged (cargo lacet)",
             "--force",
         ])?;
         println!("The `{LABEL}` label is there.");
@@ -772,7 +764,8 @@ impl Shipper {
             self.git(&["branch", "--quiet", "--track", NEXT, &format!("origin/{NEXT}")])?;
             println!("Created {NEXT} here, following GitHub's.");
         }
-        let checks: Vec<serde_json::Value> = CHECKS.iter().map(|check| serde_json::json!({ "context": check })).collect();
+        let github = &project()?.config.github;
+        let checks: Vec<serde_json::Value> = github.checks.iter().map(|check| serde_json::json!({ "context": check })).collect();
         let pull_request = serde_json::json!({
             "type": "pull_request",
             "parameters": {
@@ -788,23 +781,30 @@ impl Shipper {
             "parameters": { "strict_required_status_checks_policy": true, "required_status_checks": checks }
         });
         let kept = [serde_json::json!({ "type": "deletion" }), serde_json::json!({ "type": "non_fast_forward" })];
-        let main_rules: Vec<serde_json::Value> = kept.iter().cloned().chain([pull_request, status_checks]).collect();
+        let required = (!checks.is_empty()).then_some(status_checks);
+        let main_rules: Vec<serde_json::Value> = kept.iter().cloned().chain([pull_request]).chain(required).collect();
         self.ruleset(MAIN, main_rules)?;
-        println!("{MAIN} only changes through pull requests whose checks pass.");
+        if checks.is_empty() {
+            println!("{MAIN} only changes through pull requests; none of their checks is required: name them in {FILE} (`github.checks`).");
+        } else {
+            println!("{MAIN} only changes through pull requests whose checks pass.");
+        }
         self.ruleset(NEXT, kept.to_vec())?;
         println!("{NEXT} can't be deleted or have its history rewritten.");
         self.gh(&["api", "--method", "PUT", &format!("{repo}/vulnerability-alerts"), "--silent"])?;
         println!("Dependabot alerts are on: Renovate reads them to fix the advisories of indirect dependencies.");
         let secrets = self.gh(&["secret", "list", "--json", "name", "--jq", ".[].name"])?;
-        if secrets.lines().any(|name| name == TOKEN) {
-            println!("The {TOKEN} secret is there.");
-        } else {
+        if let Some(token) = &github.token
+            && !secrets.lines().any(|name| name == token)
+        {
             println!(
-                "\nThe Dependencies workflow needs a token of yours, as the {TOKEN} secret, for Renovate and for its pull requests'\n\
+                "\nThe Dependencies workflow needs a token of yours, as the {token} secret, for Renovate and for its pull requests'\n\
                  checks to run. Make a fine-grained one for this repository alone: https://github.com/settings/personal-access-tokens/new\n\
                  with the permissions Contents, Pull requests, Issues, Workflows, Commit statuses (read and write), Actions and\n\
-                 Dependabot alerts (read), then: gh secret set {TOKEN}"
+                 Dependabot alerts (read), then: gh secret set {token}"
             );
+        } else if let Some(token) = &github.token {
+            println!("The {token} secret is there.");
         }
         if self.branch().as_deref() == Some(MAIN) && !self.dirty()? && self.contains(&format!("origin/{NEXT}"), "HEAD") {
             self.git(&["switch", "--quiet", NEXT])?;
@@ -817,7 +817,7 @@ impl Shipper {
 
     /// Creates or updates the ruleset of `branch`, named after it, with `rules`.
     fn ruleset(&self, branch: &str, rules: Vec<serde_json::Value>) -> Result<()> {
-        let name = format!("cargo ship: {branch}");
+        let name = format!("cargo lacet: {branch}");
         let body = serde_json::json!({
             "name": name,
             "target": "branch",
@@ -847,9 +847,9 @@ impl Shipper {
     }
 }
 
-/// The message `cargo ship start-fix` stashes the changes of `from` under, to find them back.
+/// The message `cargo lacet start-fix` stashes the changes of `from` under, to find them back.
 fn stash_message(from: &str, branch: &str) -> String {
-    format!("cargo ship: {from} before {branch}")
+    format!("cargo lacet: {from} before {branch}")
 }
 
 /// The files under `dir`, recursively, sorted.

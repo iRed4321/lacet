@@ -1,11 +1,12 @@
-//! `CHANGELOG.md`: what changed, written by hand under `## Unreleased`. `cargo ship stable` and `fix` name
+//! `CHANGELOG.md`: what changed, written by hand under `## Unreleased`. `cargo lacet stable` and `fix` name
 //! that section after the version they release and commit it; the Release workflow publishes it as the notes.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use semver::Version;
 
-use crate::tools::{Result, repo_root};
+use crate::config::project;
+use crate::tools::Result;
 
 /// The changelog, from the repository root.
 pub const CHANGELOG: &str = "CHANGELOG.md";
@@ -69,7 +70,7 @@ pub struct StableChangelog {
 /// The working tree's changelog for releasing `version`: its `## Unreleased` section named
 /// `## <version> - <date>`, or the `## <version>` section an earlier try of this release named.
 pub fn for_stable(version: &Version) -> Result<StableChangelog> {
-    let current = std::fs::read_to_string(repo_root().join(CHANGELOG)).map_err(|e| format!("reading {CHANGELOG}: {e}"))?;
+    let current = std::fs::read_to_string(project()?.root.join(CHANGELOG)).map_err(|e| format!("reading {CHANGELOG}: {e}"))?;
     let name = version.to_string();
     let text = match (find(&current, &name), find(&current, UNRELEASED).filter(|(_, body)| !body.is_empty())) {
         (Some(_), Some(_)) => {
@@ -221,12 +222,12 @@ pub fn with_fixes(changelog: &str, lines: &[String]) -> String {
     out.join(ending) + ending
 }
 
-/// `cargo xtask release-notes`: prints the notes of `version` from the changelog of the working tree.
+/// `cargo lacet release-notes`: prints the notes of `version` from the changelog of the working tree.
 pub fn print_notes(version: &str) -> Result<()> {
     let version = Version::parse(version).map_err(|e| format!("{version} is not a version: {e}"))?;
-    let text = std::fs::read_to_string(repo_root().join(CHANGELOG)).map_err(|e| format!("reading {CHANGELOG}: {e}"))?;
+    let text = std::fs::read_to_string(project()?.root.join(CHANGELOG)).map_err(|e| format!("reading {CHANGELOG}: {e}"))?;
     let notes = section(&text, &version.to_string()).ok_or_else(|| {
-        format!("{CHANGELOG} has no `## {version}` section: `cargo ship stable` and `cargo ship fix` name the `## {UNRELEASED}` one")
+        format!("{CHANGELOG} has no `## {version}` section: `cargo lacet stable` and `cargo lacet fix` name the `## {UNRELEASED}` one")
     })?;
     println!("{notes}");
     Ok(())

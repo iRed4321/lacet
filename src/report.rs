@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::tools::{Result, repo_root, summary};
+use crate::config::project;
+use crate::tools::{Result, summary};
 
 /// The compile time from which a unit is listed among the slow ones.
 const SLOW: f64 = 10.0;
@@ -19,7 +20,7 @@ const SYSTEMS: [(&str, &str); 3] = [("linux", "🐧 Linux"), ("windows", "🪟 W
 /// the results of the test runs of `tests` (name and nextest JUnit file) and the summary of `cargo llvm-cov
 /// report --json --summary-only` in `coverage`; a missing test or coverage file is skipped.
 pub fn save(step: &str, packages: &[&Path], tests: &[(&str, &Path)], coverage: Option<&Path>) -> Result<()> {
-    let path = repo_root().join("target/cargo-timings/cargo-timing.html");
+    let path = project()?.root.join("target/cargo-timings/cargo-timing.html");
     let html = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e} (build with --timings first)", path.display()))?;
     let number = |key: &str| info(&html, key).and_then(|v| v.split(['s', ' ']).next()?.parse::<f64>().ok()).unwrap_or(0.0);
     let packages = (packages.iter())
@@ -39,7 +40,7 @@ pub fn save(step: &str, packages: &[&Path], tests: &[(&str, &Path)], coverage: O
         "tests": test_results(tests),
         "coverage": coverage.filter(|file| file.is_file()).map(coverage_summary).transpose()?,
     });
-    let dir = repo_root().join("target/reports");
+    let dir = project()?.root.join("target/reports");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let slug: String = step.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     let file = dir.join(format!("{slug}-{}.json", std::env::consts::OS));
@@ -90,19 +91,28 @@ fn test_results(tests: &[(&str, &Path)]) -> Value {
     Value::Array(results)
 }
 
-/// The totals of an llvm-cov JSON summary, and its lines by module of the app and of its core
-/// (`core/` before the name), a module being a folder or a file at the top of `src`, each as `[covered, count]`.
+/// The totals of an llvm-cov JSON summary, and its lines by module: a folder or file at the top of a member's
+/// `src`, after `<member>/` (the package's prefix left out, none for the package), each as `[covered, count]`.
 fn coverage_summary(file: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let summary: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     let data = &summary["data"][0];
     let pair = |of: &Value, key: &str| [of[key]["covered"].as_u64().unwrap_or(0), of[key]["count"].as_u64().unwrap_or(0)];
+    let project = project()?;
+    let package = &project.config.package;
+    let mut folders: Vec<(&str, String)> = (project.members()?.iter())
+        .map(|(name, src)| {
+            let label =
+                if name == package { String::new() } else { format!("{}/", name.strip_prefix(&format!("{package}-")).unwrap_or(name)) };
+            (src.as_str(), label)
+        })
+        .collect();
+    // the deepest folder first: a package at the root has `src/`, which every member's path holds
+    folders.sort_by_key(|(src, _)| std::cmp::Reverse(src.len()));
     let mut modules = std::collections::BTreeMap::<String, [u64; 2]>::new();
     for entry in data["files"].as_array().map(Vec::as_slice).unwrap_or_default() {
         let name = entry["filename"].as_str().unwrap_or_default().replace('\\', "/");
-        let crate_path = [("crates/cachemire/src/", ""), ("crates/cachemire-core/src/", "core/")]
-            .into_iter()
-            .find_map(|(src, label)| Some((name.split_once(src)?.1, label)));
+        let crate_path = folders.iter().find_map(|(src, label)| Some((name.split_once(src)?.1, label)));
         let module = match crate_path {
             Some((rest, label)) => rest.split_once('/').map_or(format!("{label}{rest}"), |(folder, _)| format!("{label}{folder}/")),
             None => "other".to_string(),
@@ -113,7 +123,7 @@ fn coverage_summary(file: &Path) -> Result<Value> {
     }
     let totals = &data["totals"];
     Ok(
-        json!({ "lines": pair(totals, "lines"), "functions": pair(totals, "functions"), "regions": pair(totals, "regions"), "modules": modules }),
+        json!({ "package": package, "lines": pair(totals, "lines"), "functions": pair(totals, "functions"), "regions": pair(totals, "regions"), "modules": modules }),
     )
 }
 
@@ -121,7 +131,11 @@ fn coverage_summary(file: &Path) -> Result<Value> {
 /// printed, and added to the job summary in GitHub Actions.
 pub fn run_task(title: &str, dir: Option<PathBuf>) -> Result<()> {
     let mut reports = Vec::new();
-    collect(&dir.unwrap_or_else(|| repo_root().join("target/reports")), &mut reports)?;
+    let dir = match dir {
+        Some(dir) => dir,
+        None => project()?.root.join("target/reports"),
+    };
+    collect(&dir, &mut reports)?;
     let markdown = render(title, &reports);
     println!("{markdown}");
     summary(&markdown)
@@ -366,7 +380,8 @@ fn coverage_section(reports: &[Report], systems: &[&(&str, &str)]) -> String {
             "🔴"
         }
     };
-    let mut out = "#### 🎯 Coverage of cachemire\n\n".to_string() + &header("", ":-:|");
+    let package = systems.iter().find_map(|(os, _)| find(os)?["package"].as_str()).unwrap_or("the code");
+    let mut out = format!("#### 🎯 Coverage of {package}\n\n") + &header("", ":-:|");
     for (key, label) in [("lines", "Lines"), ("functions", "Functions"), ("regions", "Regions")] {
         out += &format!("| **{label}** |");
         for (os, _) in systems {

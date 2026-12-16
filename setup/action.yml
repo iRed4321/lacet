@@ -1,0 +1,34 @@
+name: Set up cargo lacet
+description: Puts a release of cargo-lacet on the PATH, refused unless its attestation shows lacet's release workflow built it.
+
+inputs:
+  version:
+    description: The release to install, as its tag (v0.1.0)
+    required: true
+  token:
+    description: A token to read the release and its attestation
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        VERSION: ${{ inputs.version }}
+        REPO: iRed4321/lacet
+      run: |
+        case "$RUNNER_OS" in
+          Linux) asset=cargo-lacet-x86_64-unknown-linux-musl; file=cargo-lacet ;;
+          Windows) asset=cargo-lacet-x86_64-pc-windows-msvc.exe; file=cargo-lacet.exe ;;
+          *) echo "::error::cargo-lacet has no build for $RUNNER_OS"; exit 1 ;;
+        esac
+        cache="$RUNNER_TOOL_CACHE"
+        if [[ "$RUNNER_OS" == Windows ]]; then cache=$(cygpath -u "$cache"); fi
+        dir="$cache/cargo-lacet/$VERSION"
+        mkdir -p "$dir"
+        gh release download "$VERSION" --repo "$REPO" --pattern "$asset" --output "$dir/$file" --clobber
+        gh attestation verify "$dir/$file" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml"
+        chmod +x "$dir/$file"
+        if [[ "$RUNNER_OS" == Windows ]]; then dir=$(cygpath -w "$dir"); fi
+        echo "$dir" >> "$GITHUB_PATH"

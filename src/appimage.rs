@@ -1,4 +1,4 @@
-//! `cargo xtask build-appimage`: the release build as a single-file AppImage in
+//! `cargo lacet build appimage`: the release build as a single-file AppImage in
 //! `target/appimage/`, packed by `appimagetool` (downloaded into `target/tools/` if missing).
 //! It carries the build machine's glibc, its loader and every library the app links or opens.
 
@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::{Project, project, required};
 use crate::report;
-use crate::tools::{APP_MANIFEST, Result, cargo, repo_root, run, works, zip_file};
-use crate::version::{in_release, read_version};
+use crate::tools::{Result, cargo, github_repo, run, set_mode, works, zip_file};
+use crate::version::{current_version, in_release};
 
 const TOOL_VERSION: &str = "1.9.1";
 const TOOL_URL: &str = "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage";
@@ -17,7 +18,7 @@ const TOOL_SHA256: &str = "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33ab
 
 pub fn run_task(fast: bool, stable: bool, as_version: Option<&str>, with_zip: bool, reported: bool) -> Result<()> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err("build-appimage only runs on x86_64 Linux".into());
+        return Err("build appimage only runs on x86_64 Linux".into());
     }
     in_release(fast, stable, as_version, || {
         compile(fast, reported)?;
@@ -29,32 +30,35 @@ pub fn run_task(fast: bool, stable: bool, as_version: Option<&str>, with_zip: bo
     })
 }
 
-/// The release (or `fast`) build of the binary, into `target/<profile>`; `timed` with `cargo --timings`.
+/// The release (or `fast`) build of the package, into `target/<profile>`; `timed` with `cargo --timings`.
 pub fn compile(fast: bool, timed: bool) -> Result<()> {
-    let root = repo_root();
+    let project = project()?;
     let profile = if fast { "fast" } else { "release" };
-    let version = read_version(&std::fs::read_to_string(root.join(APP_MANIFEST)).map_err(|e| e.to_string())?)?;
-    println!("Building Cachemire {version} ({profile})...");
-    run(cargo().current_dir(&root).args(["build", "--profile", profile, "--locked"]).args(timed.then_some("--timings")))
+    println!("Building {} {} ({profile})...", project.name(), current_version()?);
+    run(cargo()
+        .current_dir(&project.root)
+        .args(["build", "--package", &project.config.package, "--profile", profile, "--locked"])
+        .args(timed.then_some("--timings")))
 }
 
 /// Packs the binary already built by [`compile`] as an AppImage, and returns its path.
 pub fn package(fast: bool, with_zip: bool) -> Result<PathBuf> {
-    let root = repo_root();
+    let project = project()?;
+    let (root, name) = (&project.root, project.name());
     let profile = if fast { "fast" } else { "release" };
-    let version = read_version(&std::fs::read_to_string(root.join(APP_MANIFEST)).map_err(|e| e.to_string())?)?;
+    let version = current_version()?;
     let out = root.join(if fast { "target/appimage-fast" } else { "target/appimage" });
-    let app_dir = out.join("Cachemire.AppDir");
+    let app_dir = out.join(format!("{name}.AppDir"));
     let _ = std::fs::remove_dir_all(&app_dir);
-    stage(&root, &app_dir, profile)?;
+    stage(project, &app_dir, profile)?;
 
-    let output = out.join(format!("Cachemire-{version}-x86_64.AppImage"));
-    let zsync = out.join(format!("Cachemire-{version}-x86_64.AppImage.zsync"));
+    let output = out.join(format!("{name}-{version}-x86_64.AppImage"));
+    let zsync = out.join(format!("{name}-{version}-x86_64.AppImage.zsync"));
     let _ = std::fs::remove_file(&output);
     let _ = std::fs::remove_file(&zsync);
-    let update = update_information(&version);
+    let update = update_information(project, &version);
     // extract-and-run: no FUSE needed to run appimagetool itself; it writes the .zsync in its current folder
-    let mut tool = Command::new(appimagetool(&root)?);
+    let mut tool = Command::new(appimagetool(root)?);
     tool.current_dir(&out).env("APPIMAGE_EXTRACT_AND_RUN", "1").env("ARCH", "x86_64");
     if let Some(update) = &update {
         tool.args(["--updateinformation", update]);
@@ -70,42 +74,52 @@ pub fn package(fast: bool, with_zip: bool) -> Result<PathBuf> {
     Ok(output)
 }
 
-/// Where AppImageUpdate and the like find the next version: the latest stable release, or the latest
-/// pre-release for a beta (`latest-all` would take it back to a fix of the older stable). None for a dev build.
-fn update_information(version: &str) -> Option<String> {
+/// Where AppImageUpdate and the like find the next version, in the GitHub releases: the latest stable one,
+/// or the latest pre-release for a beta (`latest-all` would take it back to a fix of the older stable).
+/// None for a dev build, or off GitHub.
+fn update_information(project: &Project, version: &str) -> Option<String> {
     let release = match version.split_once('-') {
         None => "latest",
         Some((_, "dev")) => return None,
         Some(_) => "latest-pre",
     };
-    Some(format!("gh-releases-zsync|iRed4321|Cachemire|{release}|Cachemire-*-x86_64.AppImage.zsync"))
+    let (owner, repo) = github_repo(&project.root)?.split_once('/').map(|(owner, repo)| (owner.to_string(), repo.to_string()))?;
+    Some(format!("gh-releases-zsync|{owner}|{repo}|{release}|{}-*-x86_64.AppImage.zsync", project.name()))
 }
 
-/// Starts the app through the bundled loader, with the bundled libraries only (not the host's cache).
-const APP_RUN: &str = r#"#!/bin/sh
-here="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+/// `AppRun`: starts `bin` through the bundled loader, with the bundled libraries only (not the host's cache).
+fn app_run(bin: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+here="${{APPDIR:-$(dirname "$(readlink -f "$0")")}}"
 exec "$here/usr/lib/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$here/usr/lib" \
-    --argv0 "$here/usr/bin/cachemire" "$here/usr/bin/cachemire" "$@"
-"#;
+    --argv0 "$here/usr/bin/{bin}" "$here/usr/bin/{bin}" "$@"
+"#
+    )
+}
 
 /// The AppDir layout: the binary, its libraries in `usr/lib`, `AppRun`, and the desktop entry and icons.
-fn stage(root: &Path, app_dir: &Path, profile: &str) -> Result<()> {
+fn stage(project: &Project, app_dir: &Path, profile: &str) -> Result<()> {
     let put = |from: &str, to: &str, mode: u32| -> Result<()> {
         let to = app_dir.join(to);
         std::fs::create_dir_all(to.parent().expect("a file path")).map_err(|e| e.to_string())?;
-        std::fs::copy(root.join(from), &to).map_err(|e| format!("{from}: {e}"))?;
+        std::fs::copy(project.root.join(from), &to).map_err(|e| format!("{from}: {e}"))?;
         set_mode(&to, mode)
     };
-    put(&format!("target/{profile}/cachemire"), "usr/bin/cachemire", 0o755)?;
-    put("resources/cachemire.desktop", "cachemire.desktop", 0o644)?;
-    put("resources/cachemire.desktop", "usr/share/applications/cachemire.desktop", 0o644)?;
-    put("resources/icon.png", "cachemire.png", 0o644)?;
-    put("resources/icon.png", "usr/share/icons/hicolor/256x256/apps/cachemire.png", 0o644)?;
-    put("resources/icon.svg", "usr/share/icons/hicolor/scalable/apps/cachemire.svg", 0o644)?;
-    bundle_libraries(app_dir, &app_dir.join("usr/bin/cachemire"))?;
-    let app_run = app_dir.join("AppRun");
-    std::fs::write(&app_run, APP_RUN).map_err(|e| e.to_string())?;
-    set_mode(&app_run, 0o755)
+    let (bin, linux) = (project.bin(), &project.config.linux);
+    let (desktop, icon) = (required(&linux.desktop, "linux.desktop")?, required(&linux.icon, "linux.icon")?);
+    put(&format!("target/{profile}/{bin}"), &format!("usr/bin/{bin}"), 0o755)?;
+    put(desktop, &format!("{bin}.desktop"), 0o644)?;
+    put(desktop, &format!("usr/share/applications/{bin}.desktop"), 0o644)?;
+    put(icon, &format!("{bin}.png"), 0o644)?;
+    put(icon, &format!("usr/share/icons/hicolor/256x256/apps/{bin}.png"), 0o644)?;
+    if let Some(svg) = &linux.icon_svg {
+        put(svg, &format!("usr/share/icons/hicolor/scalable/apps/{bin}.svg"), 0o644)?;
+    }
+    bundle_libraries(app_dir, &app_dir.join(format!("usr/bin/{bin}")))?;
+    let launcher = app_dir.join("AppRun");
+    std::fs::write(&launcher, app_run(bin)).map_err(|e| e.to_string())?;
+    set_mode(&launcher, 0o755)
 }
 
 /// Copies into `usr/lib` the libraries `binary` links (glibc and its loader too), the ones it opens
@@ -231,14 +245,4 @@ fn check_sha256(path: &Path) -> Result<()> {
         return Ok(());
     }
     Err(format!("{} has SHA-256 {found}, not the expected {TOOL_SHA256}: refusing to run it", path.display()))
-}
-
-#[cfg(unix)]
-pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).map_err(|e| e.to_string())
-}
-
-#[cfg(not(unix))]
-pub fn set_mode(_: &Path, _: u32) -> Result<()> {
-    Ok(())
 }

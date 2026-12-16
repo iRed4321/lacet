@@ -1,0 +1,78 @@
+name: Release
+
+# a pushed `v*` tag: the Linux (static, musl) and Windows binaries, their build provenance attestations
+# (what the setup action checks) and SHA256SUMS, in a GitHub release of that tag
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            exe: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Windows: the C runtime linked in, so the exe needs no Visual C++ redistributable
+      RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - name: Build
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir dist
+          cp "target/${{ matrix.target }}/release/cargo-lacet${{ matrix.exe }}" "dist/cargo-lacet-${{ matrix.target }}${{ matrix.exe }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cargo-lacet-${{ matrix.target }}
+          path: dist/
+          retention-days: 5
+
+  publish:
+    name: GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cargo-lacet-*
+          path: dist
+          merge-multiple: true
+      # signed proof of which workflow run built each binary (`gh attestation verify <file> --repo iRed4321/lacet`)
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+      - name: Checksums
+        run: cd dist && sha256sum * | tee ../SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
